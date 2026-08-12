@@ -1,0 +1,29 @@
+# ROS 2 build artifacts
+build/
+install/
+log/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.swp
+
+# VSCode or IDEs
+.vscode/
+.idea/
+
+# Colcon metadata
+.colcon/
+
+# ROS 2 launch logs
+*.log
+
+# Environment
+.env
+*.launch.py~
+
+# Mac/Linux specific
+.DS_Store
+*.egg-info/
