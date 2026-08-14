@@ -95,10 +95,12 @@ def generate_launch_description():
         executable='astar_planner',
         name='astar_planner',
         parameters=[{
-            'grid_resolution': 0.1,
-            'robot_radius': 0.2,
-            'max_planning_time': 5.0,
-            'replanning_threshold': 2.0,
+            'grid_resolution':       0.1,
+            'robot_radius':          0.105,   
+            'max_planning_time':     5.0,
+            'replanning_threshold':  0.3,    
+            'replan_interval':       2.0,     
+            'obstacle_replan_count': 5,       
         }],
         output='screen'
     )
