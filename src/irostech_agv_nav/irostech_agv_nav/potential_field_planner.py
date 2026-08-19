@@ -305,6 +305,48 @@ class PotentialFieldPlanner(Node):
         
         # Only consider stuck if consistently not moving
         return self.stuck_count > 10
+
+
+    def is_goal_blocked_by_obstacle(self, robot_pose):
+        """
+        Cek apakah arah ke goal diblokir obstacle.
+        Hanya aktif ketika robot sudah dekat ke goal (< 1.0m).
+        Dipanggil dari control_loop sebelum navigasi normal.
+        """
+        if self.current_scan is None or self.global_path is None:
+            return False
+
+        final_goal = self.global_path.poses[-1]
+        robot_yaw  = self.quaternion_to_yaw(robot_pose.orientation)
+
+        dx = final_goal.pose.position.x - robot_pose.position.x
+        dy = final_goal.pose.position.y - robot_pose.position.y
+        dist_to_goal = sqrt(dx**2 + dy**2)
+
+        # Hanya cek jika sudah cukup dekat ke goal
+        if dist_to_goal > 1.0:
+            return False
+
+        goal_yaw = atan2(dy, dx)
+
+        scan = self.current_scan
+        for i, r in enumerate(scan.ranges):
+            if r < scan.range_min or r > scan.range_max:
+                continue
+
+            angle      = scan.angle_min + i * scan.angle_increment
+            global_ang = robot_yaw + angle
+
+            # Selisih sudut ray ini dengan arah ke goal
+            diff = global_ang - goal_yaw
+            while diff >  pi: diff -= 2*pi
+            while diff < -pi: diff += 2*pi
+
+            # Ray mengarah ke goal (cone ±30°) dan ada obstacle dekat
+            if abs(diff) < pi/6 and r < 0.3:
+                return True
+
+        return False
     
     def smooth_force(self, fx: float, fy: float) -> tuple[float, float]:
         """Apply exponential smoothing to the calculated force vector."""
@@ -416,11 +458,10 @@ class PotentialFieldPlanner(Node):
         return local_path
     
     def control_loop(self):
-        """Main control loop"""
         if self.global_path is None:
             self.get_logger().info('Waiting for global path...', throttle_duration_sec=3.0)
             return
-            
+
         robot_pose = self.get_robot_pose()
         if robot_pose is None:
             return
@@ -428,33 +469,46 @@ class PotentialFieldPlanner(Node):
             self.get_logger().warn('No pose available', throttle_duration_sec=3.0)
             return
         robot_pose = self.current_pose
-            
-        
-        final_goal = self.global_path.poses[-1]
+
+        final_goal   = self.global_path.poses[-1]
         dist_to_goal = sqrt(
             (robot_pose.position.x - final_goal.pose.position.x)**2 +
             (robot_pose.position.y - final_goal.pose.position.y)**2
         )
-        
-        self.get_logger().info(f'Distance to goal: {dist_to_goal:.3f}m', throttle_duration_sec=1.0)    
-            
+
+        self.get_logger().info(
+            f'Distance to goal: {dist_to_goal:.3f}m',
+            throttle_duration_sec=1.0)
+
+        # ── Cek goal tercapai normal ──────────────────────────
         if dist_to_goal < self.goal_threshold:
-            self.get_logger().info('Goal reached! Stopping.', throttle_duration_sec=2.0)
-            # Reset state
+            self.get_logger().info('Goal reached! Stopping.')
             self.global_path = None
             self.stuck_count = 0
             self.position_history.clear()
-            return  # Stop semua gerakan
-        
-        # Calculate potential field target
+            return
+
+        # ── TAMBAH: Cek goal terblokir obstacle ──────────────
+        if self.is_goal_blocked_by_obstacle(robot_pose):
+            if dist_to_goal < 0.8:
+                self.get_logger().warn(
+                    f'Goal terblokir obstacle, berhenti '
+                    f'{dist_to_goal:.2f}m dari goal',
+                    throttle_duration_sec=2.0
+                )
+                self.global_path = None
+                self.stuck_count = 0
+                self.position_history.clear()
+                return
+        # ─────────────────────────────────────────────────────
+
+        # ── Navigasi normal ───────────────────────────────────
         target_pose = self.calculate_potential_field_target()
         if target_pose is None:
             return
-        
-        # Publish target pose
+
         self.target_pose_pub.publish(target_pose)
-        
-        # Create and publish local path
+
         local_path = self.create_local_path(target_pose)
         if local_path is not None:
             self.local_path_pub.publish(local_path)

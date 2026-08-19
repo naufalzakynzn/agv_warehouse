@@ -263,7 +263,67 @@ class AStarPlanner(Node):
  
     def heuristic(self, gx1, gy1, gx2, gy2):
         return sqrt((gx1-gx2)**2 + (gy1-gy2)**2)
- 
+
+
+
+    # ────────────────────────────────────────────────────────
+    #  Goal Utilities
+    # ────────────────────────────────────────────────────────
+
+    def find_best_reachable_goal(self, robot_x, robot_y, goal_x, goal_y):
+        ggx, ggy = self.world_to_grid(goal_x, goal_y)
+
+        # Jika goal masih valid, tidak perlu cari alternatif
+        if ggx is not None and self.is_valid_cell(ggx, ggy):
+            return goal_x, goal_y
+
+        self.get_logger().warn(
+            f'Goal ({goal_x:.2f},{goal_y:.2f}) sekarang di dalam obstacle '
+            f'— mencari titik terbaik yang bisa dicapai...'
+        )
+
+        # Cari titik bebas terdekat ke goal dalam radius bertahap
+        best_x, best_y = None, None
+        best_dist_to_goal = float('inf')
+
+        # Pencarian spiral dari goal keluar
+        for radius in range(1, 30):  # max 30 cell = 3m jika resolution 0.1
+            for dx in range(-radius, radius + 1):
+                for dy in range(-radius, radius + 1):
+                    # Hanya cek di ring terluar radius ini
+                    if abs(dx) != radius and abs(dy) != radius:
+                        continue
+
+                    cx = ggx + dx
+                    cy = ggy + dy
+
+                    if not self.is_valid_cell(cx, cy):
+                        continue
+
+                    # Konversi ke world
+                    wx, wy = self.grid_to_world(cx, cy)
+                    if wx is None:
+                        continue
+
+                    # Jarak titik ini ke goal original
+                    dist = sqrt((wx - goal_x)**2 + (wy - goal_y)**2)
+                    if dist < best_dist_to_goal:
+                        best_dist_to_goal = dist
+                        best_x, best_y = wx, wy
+
+            # Kalau sudah ketemu di radius ini, stop
+            if best_x is not None:
+                self.get_logger().info(
+                    f'Titik terbaik ditemukan: ({best_x:.2f},{best_y:.2f}) '
+                    f'jarak {best_dist_to_goal:.2f}m dari goal original'
+                )
+                return best_x, best_y
+
+        # Tidak ketemu sama sekali → return None
+        self.get_logger().error('Tidak ada titik bebas di sekitar goal')
+        return None, None
+
+
     # ─────────────────────────────────────────────────────────
     #  A* Search
     # ─────────────────────────────────────────────────────────
@@ -365,75 +425,82 @@ class AStarPlanner(Node):
     # ─────────────────────────────────────────────────────────
  
     def plan_path(self):
-        """
-        Replan dari posisi robot SAAT INI ke goal.
-        Guard dengan is_planning agar tidak double-plan.
-        """
         if self.is_planning:
-            self.get_logger().warn(
-                'Planning already in progress, skipping',
-                throttle_duration_sec=1.0)
             return
- 
+
         if self.current_map is None or self.current_goal is None:
-            self.get_logger().warn(
-                'Cannot plan: missing map or goal',
-                throttle_duration_sec=5.0)
             return
- 
-        # ── Ambil posisi robot SAAT INI sebagai start ─────────
-        # Ini yang memastikan A* selalu replan dari posisi terkini
+
         current_pose = self.get_robot_pose()
         if current_pose is None:
-            self.get_logger().warn(
-                'Cannot get robot pose, skipping planning',
-                throttle_duration_sec=5.0)
             return
- 
+
         self.is_planning = True
         start_time = self.get_clock().now()
- 
+
         try:
-            path = self.astar_search(
-                current_pose.position.x,   # ← selalu dari posisi robot sekarang
+            goal_x = self.current_goal.pose.position.x
+            goal_y = self.current_goal.pose.position.y
+
+            # ── Cari goal terbaik yang bisa dicapai ──────────────
+            # Ini yang handle kasus goal di obstacle yang baru terpetakan
+            actual_goal_x, actual_goal_y = self.find_best_reachable_goal(
+                current_pose.position.x,
                 current_pose.position.y,
-                self.current_goal.pose.position.x,
-                self.current_goal.pose.position.y
+                goal_x, goal_y
             )
- 
-            planning_time = (
-                self.get_clock().now() - start_time
-            ).nanoseconds / 1e9
- 
-            if path is None:
-                self.get_logger().error('No path found to goal')
+
+            if actual_goal_x is None:
+                self.get_logger().error('Tidak ada titik yang bisa dicapai')
                 status = String()
                 status.data = 'PLANNING_FAILED'
                 self.status_pub.publish(status)
                 return
- 
-            smoothed   = self.smooth_path(path)
-            path_msg   = self.create_path_message(smoothed)
- 
-            # Publish path baru
+
+            # Log jika goal digeser
+            if (abs(actual_goal_x - goal_x) > 0.05 or
+                    abs(actual_goal_y - goal_y) > 0.05):
+                self.get_logger().warn(
+                    f'Goal digeser dari ({goal_x:.2f},{goal_y:.2f}) '
+                    f'ke ({actual_goal_x:.2f},{actual_goal_y:.2f}) '
+                    f'karena obstacle'
+                )
+
+            path = self.astar_search(
+                current_pose.position.x,
+                current_pose.position.y,
+                actual_goal_x,   # ← pakai goal yang sudah disesuaikan
+                actual_goal_y
+            )
+
+            planning_time = (
+                self.get_clock().now() - start_time
+            ).nanoseconds / 1e9
+
+            if path is None:
+                status = String()
+                status.data = 'PLANNING_FAILED'
+                self.status_pub.publish(status)
+                return
+
+            smoothed  = self.smooth_path(path)
+            path_msg  = self.create_path_message(smoothed)
             self.path_pub.publish(path_msg)
             self.last_path = path_msg
             self.last_replan_time = self.get_clock().now()
- 
+
             status = String()
-            status.data = (f'PLANNING_SUCCESS,{len(smoothed)},'
-                           f'{planning_time:.3f}')
+            status.data = f'PLANNING_SUCCESS,{len(smoothed)},{planning_time:.3f}'
             self.status_pub.publish(status)
- 
+
             self.get_logger().info(
-                f'Path replanned from '
-                f'({current_pose.position.x:.2f},{current_pose.position.y:.2f}) '
-                f'→ goal | {len(smoothed)} waypoints | {planning_time:.3f}s')
- 
+                f'Path replanned | {len(smoothed)} waypoints | '
+                f'{planning_time:.3f}s'
+            )
+
         finally:
-            # Selalu release guard meski terjadi exception
             self.is_planning = False
- 
+    
  
 def main(args=None):
     rclpy.init(args=args)
