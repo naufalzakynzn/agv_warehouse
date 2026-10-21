@@ -21,8 +21,6 @@ slam_toolbox:
     base_frame: base_link
     scan_topic: /scan
 
-    # NOTE: provide_odom_frame DIHAPUS
-    # odom->base_link disupply oleh static_odom_publisher.py
     
     # ========================================
     # MODE

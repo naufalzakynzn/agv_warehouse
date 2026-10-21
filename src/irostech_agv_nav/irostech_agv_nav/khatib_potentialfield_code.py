@@ -17,7 +17,7 @@ from tf2_ros import (TransformListener, Buffer,
                      ExtrapolationException)
 from rclpy.qos import QoSProfile
 from rclpy.duration import Duration
-from math import sqrt, atan2, cos, sin
+from math import sqrt, atan2, cos, sin, pi
  
  
 class KhatibPotentialFieldPlanner(Node):
@@ -36,6 +36,11 @@ class KhatibPotentialFieldPlanner(Node):
         self.declare_parameter('max_linear_vel', 0.22)  # batas linear (m/s)
         self.declare_parameter('max_angular_vel',1.0)   # batas angular (rad/s)
         self.declare_parameter('lookahead_distance', 0.4)
+        self.declare_parameter('min_lookahead_distance', 0.15)
+        self.declare_parameter('final_approach_distance', 0.75)
+        self.declare_parameter('force_smooth_alpha', 0.10)
+        self.declare_parameter('force_deadband', 0.01)
+        self.declare_parameter('min_target_step', 0.10)
  
         self.zeta            = self.get_parameter('zeta').value
         self.eta             = self.get_parameter('eta').value
@@ -44,6 +49,11 @@ class KhatibPotentialFieldPlanner(Node):
         self.max_linear_vel  = self.get_parameter('max_linear_vel').value
         self.max_angular_vel = self.get_parameter('max_angular_vel').value
         self.lookahead_distance = self.get_parameter('lookahead_distance').value
+        self.min_lookahead_distance = self.get_parameter('min_lookahead_distance').value
+        self.final_approach_distance = self.get_parameter('final_approach_distance').value
+        self.force_smooth_alpha = self.get_parameter('force_smooth_alpha').value
+        self.force_deadband = self.get_parameter('force_deadband').value
+        self.min_target_step = self.get_parameter('min_target_step').value
  
         # ── Subscribers ───────────────────────────────────────
         self.scan_sub = self.create_subscription(
@@ -57,6 +67,7 @@ class KhatibPotentialFieldPlanner(Node):
         self.local_path_pub  = self.create_publisher(Path, '/local_path', 1)
         self.target_pose_pub = self.create_publisher(PoseStamped, '/target_pose', 10)
         self.obstacle_pub    = self.create_publisher(Bool, '/obstacle_detected', 1)
+        self.navigation_stop_pub = self.create_publisher(Bool, '/navigation_stop', 1)
  
         # ── TF ────────────────────────────────────────────────
         self.tf_buffer   = Buffer(cache_time=Duration(seconds=10.0))
@@ -67,6 +78,8 @@ class KhatibPotentialFieldPlanner(Node):
         self.global_path         = None
         self.current_pose        = None
         self.target_waypoint_idx = 0
+        self.smooth_fx = 0.0
+        self.smooth_fy = 0.0
  
         self.timer = self.create_timer(0.05, self.control_loop)  # 20 Hz
  
@@ -85,6 +98,8 @@ class KhatibPotentialFieldPlanner(Node):
     def global_path_callback(self, msg):
         self.global_path         = msg
         self.target_waypoint_idx = 0
+        self.navigation_stop_pub.publish(Bool(data=len(msg.poses) == 0))
+
         self.get_logger().info(
             f'Global path received: {len(msg.poses)} waypoints')
  
@@ -138,9 +153,15 @@ class KhatibPotentialFieldPlanner(Node):
             else:
                 break
  
-        # Lookahead: cari waypoint sejauh lookahead_distance dari posisi robot
+        # Match PF reference: reduce lookahead during final approach.
         lookahead_idx  = self.target_waypoint_idx
         cumulative     = 0.0
+        final_goal = poses[-1]
+        distance_to_goal = sqrt(
+            (robot_pose.position.x - final_goal.pose.position.x)**2 +
+            (robot_pose.position.y - final_goal.pose.position.y)**2
+        )
+        lookahead_distance = self.get_adaptive_lookahead(distance_to_goal)
  
         for i in range(self.target_waypoint_idx, n - 1):
             cur = poses[i]
@@ -150,11 +171,25 @@ class KhatibPotentialFieldPlanner(Node):
                 (nxt.pose.position.y - cur.pose.position.y)**2
             )
             cumulative += seg
-            if cumulative >= self.lookahead_distance:
+            if cumulative >= lookahead_distance:
                 lookahead_idx = i + 1
                 break
  
         return poses[lookahead_idx]
+
+    def get_adaptive_lookahead(self, distance_to_goal):
+        if self.final_approach_distance <= 0.0:
+            return self.lookahead_distance
+        ratio = min(1.0, distance_to_goal / self.final_approach_distance)
+        return self.min_lookahead_distance + (
+            self.lookahead_distance - self.min_lookahead_distance
+        ) * ratio
+
+    def smooth_force(self, fx, fy):
+        alpha = self.force_smooth_alpha
+        self.smooth_fx = alpha * fx + (1.0 - alpha) * self.smooth_fx
+        self.smooth_fy = alpha * fy + (1.0 - alpha) * self.smooth_fy
+        return self.smooth_fx, self.smooth_fy
  
     # ─────────────────────────────────────────────────────────
     #  Khatib Attractive Force  [Eq. 5 — FA = ζ(qg - q)]
@@ -262,11 +297,20 @@ class KhatibPotentialFieldPlanner(Node):
         if dist_final < self.goal_threshold:
             self.get_logger().info(
                 'Goal reached!', throttle_duration_sec=2.0)
+            
+            stop_msg = Bool()
+            stop_msg.data = True
+            self.navigation_stop_pub.publish(stop_msg)
+
             self.global_path = None
             return
  
         # ── Pilih waypoint target ─────────────────────────────
         target_wp = self.get_target_waypoint(robot_pose)
+        path_yaw = atan2(
+            target_wp.pose.position.y - robot_pose.position.y,
+            target_wp.pose.position.x - robot_pose.position.x
+        )
  
         # ── Hitung total force  F = FA + Σ FR_i  [Eq. 6] ─────
         fa_x, fa_y = self.attractive_force(robot_pose, target_wp)
@@ -274,28 +318,58 @@ class KhatibPotentialFieldPlanner(Node):
  
         fx = fa_x + fr_x   # F = FA + FR  [Eq. 6]
         fy = fa_y + fr_y
+
+        if sqrt(fr_x * fr_x + fr_y * fr_y) < 0.01:
+            self.smooth_fx = 0.0
+            self.smooth_fy = 0.0
+        fx, fy = self.smooth_force(fx, fy)
  
         # ── Hitung target pose dari resultant force ───────────
         magnitude = sqrt(fx*fx + fy*fy)
-        if magnitude < 1e-6:
-            return
- 
-        # Skalakan step agar tidak terlalu jauh
-        step     = min(0.5, magnitude)
-        target_x = robot_pose.position.x + (fx / magnitude) * step
-        target_y = robot_pose.position.y + (fy / magnitude) * step
- 
         # ── Buat dan publish target_pose ──────────────────────
         target_pose = PoseStamped()
         target_pose.header.frame_id = 'map'
         target_pose.header.stamp    = self.get_clock().now().to_msg()
-        target_pose.pose.position.x = target_x
-        target_pose.pose.position.y = target_y
-        target_pose.pose.position.z = 0.0
- 
-        target_yaw = atan2(fy, fx)
-        target_pose.pose.orientation.z = sin(target_yaw / 2.0)
-        target_pose.pose.orientation.w = cos(target_yaw / 2.0)
+
+        if magnitude < self.force_deadband:
+            # Force resultan terlalu kecil; tetap kirim waypoint sebagai fallback.
+            target_pose.pose = target_wp.pose
+        else:
+            desired_yaw = atan2(fy, fx)
+            angle_diff = atan2(
+                sin(desired_yaw - path_yaw),
+                cos(desired_yaw - path_yaw)
+            )
+            max_path_deviation = pi / 3.0
+            if abs(angle_diff) > max_path_deviation:
+                desired_yaw = path_yaw + max_path_deviation * (
+                    1.0 if angle_diff > 0.0 else -1.0
+                )
+                fx = cos(desired_yaw) * magnitude
+                fy = sin(desired_yaw) * magnitude
+
+            # Pertahankan arah gaya, tetapi hindari target terlalu dekat
+            # sehingga PID langsung menganggap target telah tercapai.
+            distance_to_goal = sqrt(
+                (robot_pose.position.x - final_goal.pose.position.x)**2 +
+                (robot_pose.position.y - final_goal.pose.position.y)**2
+            )
+            step = min(
+                0.5,
+                max(magnitude, self.min_target_step),
+                distance_to_goal
+            )
+            target_pose.pose.position.x = (
+                robot_pose.position.x + (fx / magnitude) * step
+            )
+            target_pose.pose.position.y = (
+                robot_pose.position.y + (fy / magnitude) * step
+            )
+            target_pose.pose.position.z = 0.0
+
+            target_yaw = atan2(fy, fx)
+            target_pose.pose.orientation.z = sin(target_yaw / 2.0)
+            target_pose.pose.orientation.w = cos(target_yaw / 2.0)
  
         self.target_pose_pub.publish(target_pose)
  

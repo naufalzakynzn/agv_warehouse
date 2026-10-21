@@ -9,7 +9,7 @@ import rclpy
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped, Twist
 from nav_msgs.msg import Odometry, Path
-from std_msgs.msg import Float64MultiArray
+from std_msgs.msg import Bool, Float64MultiArray
 import numpy as np
 from math import sqrt, atan2, cos, sin, pi
 from rclpy.qos import QoSProfile
@@ -71,6 +71,8 @@ class AdaptivePIDController(Node):
             Odometry, '/odom', self.odom_callback, qos)
         self.local_path_sub = self.create_subscription(
             Path, '/local_path', self.local_path_callback, qos)
+        self.navigation_stop_sub = self.create_subscription(
+            Bool, '/navigation_stop', self.navigation_stop_callback, qos)
         
         # Publishers
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
@@ -81,6 +83,7 @@ class AdaptivePIDController(Node):
         self.current_velocity = None
         self.target_pose = None
         self.local_path = None
+        self.navigation_stopped = False
         
         # PID state
         self.linear_error_integral = 0.0
@@ -118,6 +121,14 @@ class AdaptivePIDController(Node):
     def local_path_callback(self, msg):
         """Process local path updates"""
         self.local_path = msg
+
+    def navigation_stop_callback(self, msg):
+        self.navigation_stopped = msg.data
+        if msg.data:
+            self.target_pose = None
+            self.local_path = None
+            self.linear_error_integral = 0.0
+            self.angular_error_integral = 0.0
 
     def normalize_angle(self, angle):
         """Normalize angle to [-pi, pi]"""
@@ -341,6 +352,10 @@ class AdaptivePIDController(Node):
     
     def control_loop(self):
         """Main control loop"""
+        if self.navigation_stopped:
+            self.cmd_vel_pub.publish(Twist())
+            return
+
         cmd_vel = self.calculate_control_commands()
         
         if cmd_vel is not None:

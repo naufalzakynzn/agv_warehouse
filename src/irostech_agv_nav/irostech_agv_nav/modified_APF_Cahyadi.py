@@ -56,6 +56,8 @@ class PotentialFieldPlanner(Node):
         self.declare_parameter('max_linear_vel', 0.22)        # TurtleBot3 Burger max (m/s)
         self.declare_parameter('max_angular_vel', 1.0)        # rad/s
         self.declare_parameter('lookahead_distance', 0.4)     # m
+        self.declare_parameter('min_lookahead_distance', 0.15)
+        self.declare_parameter('final_approach_distance', 0.75)
         self.declare_parameter('force_smooth_alpha', 0.15)    # EMA smoothing (lebih rendah = lebih smooth)
         self.declare_parameter('force_deadband', 0.05)        # abaikan force sangat kecil
 
@@ -89,6 +91,8 @@ class PotentialFieldPlanner(Node):
         self.max_linear_vel     = self.get_parameter('max_linear_vel').value
         self.max_angular_vel    = self.get_parameter('max_angular_vel').value
         self.lookahead_distance = self.get_parameter('lookahead_distance').value
+        self.min_lookahead_distance = self.get_parameter('min_lookahead_distance').value
+        self.final_approach_distance = self.get_parameter('final_approach_distance').value
         self.force_smooth_alpha = self.get_parameter('force_smooth_alpha').value
         self.force_deadband     = self.get_parameter('force_deadband').value
 
@@ -119,6 +123,7 @@ class PotentialFieldPlanner(Node):
         self.local_path_pub  = self.create_publisher(Path, '/local_path', 1)
         self.target_pose_pub = self.create_publisher(PoseStamped, '/target_pose', 10)
         self.obstacle_pub    = self.create_publisher(Bool, '/obstacle_detected', 1)
+        self.navigation_stop_pub = self.create_publisher(Bool, '/navigation_stop', 1)
         self.marker_pub      = self.create_publisher(MarkerArray, '/pf_visualization', 10)
 
         # ── TF ───────────────────────────────────────────────────
@@ -164,6 +169,7 @@ class PotentialFieldPlanner(Node):
     def global_path_callback(self, msg):
         self.global_path = msg
         self.target_waypoint_idx = 0
+        self.navigation_stop_pub.publish(Bool(data=len(msg.poses) == 0))
         self.get_logger().info(f'Global path received: {len(msg.poses)} waypoints')
 
     def odom_callback(self, msg):
@@ -243,17 +249,32 @@ class PotentialFieldPlanner(Node):
         # Lookahead
         lookahead_idx      = closest_idx
         cumulative_distance = 0.0
+        final_goal = self.global_path.poses[-1]
+        distance_to_goal = sqrt(
+            (robot_pose.position.x - final_goal.pose.position.x)**2 +
+            (robot_pose.position.y - final_goal.pose.position.y)**2
+        )
+        lookahead_distance = self.get_adaptive_lookahead(distance_to_goal)
+
         for i in range(closest_idx, len(self.global_path.poses) - 1):
             cur  = self.global_path.poses[i]
             nxt  = self.global_path.poses[i + 1]
             seg  = sqrt((nxt.pose.position.x - cur.pose.position.x)**2 +
                         (nxt.pose.position.y - cur.pose.position.y)**2)
             cumulative_distance += seg
-            if cumulative_distance >= self.lookahead_distance:
+            if cumulative_distance >= lookahead_distance:
                 lookahead_idx = i + 1
                 break
 
         return self.global_path.poses[lookahead_idx]
+
+    def get_adaptive_lookahead(self, distance_to_goal):
+        if self.final_approach_distance <= 0.0:
+            return self.lookahead_distance
+        ratio = min(1.0, distance_to_goal / self.final_approach_distance)
+        return self.min_lookahead_distance + (
+            self.lookahead_distance - self.min_lookahead_distance
+        ) * ratio
 
     # ─────────────────────────────────────────────────────────────
     #  CORE: Perhitungan force berdasarkan Cahyadi 2025
@@ -309,62 +330,83 @@ class PotentialFieldPlanner(Node):
         fb_x_total = 0.0
         fb_y_total = 0.0
         obstacle_detected = False
-        n_active_obstacles = 0
-
-        # Cluster ray untuk hindari ledakan force
-        # Ambil ray dengan jarak minimum setiap 5 derajat
         scan = self.current_scan
-        cluster_size = max(1, int(round(
-            (5.0 * pi / 180.0) / abs(scan.angle_increment)
-        )))
 
-        i = 0
-        while i < len(scan.ranges):
-            # Ambil minimum dalam cluster
-            cluster_end = min(i + cluster_size, len(scan.ranges))
-            cluster_rays = [
-                (j, scan.ranges[j])
-                for j in range(i, cluster_end)
-                if (scan.range_min <= scan.ranges[j] <= scan.range_max)
-            ]
+        # Process every valid laser ray, matching the other APF implementations.
+        for i, rho_i in enumerate(scan.ranges):
+            if (rho_i < scan.range_min or
+                    rho_i > scan.range_max or
+                    rho_i >= self.repulsive_range):
+                continue
 
-            if cluster_rays:
-                best_idx, rho_i = min(cluster_rays, key=lambda x: x[1])
+            obstacle_detected = True
 
-                if rho_i < self.repulsive_range:
-                    obstacle_detected = True
-                    n_active_obstacles += 1
+            # Posisi obstacle dalam frame global
+            angle_i      = scan.angle_min + i * scan.angle_increment
+            global_angle = robot_yaw + angle_i
+            obs_x = qx + rho_i * cos(global_angle)
+            obs_y = qy + rho_i * sin(global_angle)
 
-                    # Posisi obstacle dalam frame global
-                    angle_i      = scan.angle_min + best_idx * scan.angle_increment
-                    global_angle = robot_yaw + angle_i
-                    obs_x = qx + rho_i * cos(global_angle)
-                    obs_y = qy + rho_i * sin(global_angle)
+            # Vektor (q - qoi)
+            dx_obs = qx - obs_x
+            dy_obs = qy - obs_y
 
-                    # Vektor (q - qoi)
+            # Di = (1/ρi - 1/ρoi)  [Eq. sebelum Eq. 28]
+            D_i = (1.0 / (rho_i + self.epsilon)) - (1.0 / self.repulsive_range)
+
+            # ∇Di = -(q - qoi) / ρi³  [Eq. 30]
+            rho_i_cubed  = (rho_i + self.epsilon) ** 3
+            grad_Di_x    = -dx_obs / rho_i_cubed
+            grad_Di_y    = -dy_obs / rho_i_cubed
+
+            # ∇UBi = ζbi [ Di·∇Di·‖q-qg‖² + Di²·(q-qg) ]  [Eq. 31]
+            # Force = -∇UBi (negatif gradient)
+            term1_x = D_i * grad_Di_x * dist_qg_sq
+            term1_y = D_i * grad_Di_y * dist_qg_sq
+            term2_x = (D_i**2) * dqx
+            term2_y = (D_i**2) * dqy
+
+            fb_x_total += -zeta_b_use * (term1_x + term2_x)
+            fb_y_total += -zeta_b_use * (term1_y + term2_y)
+
+
+        if obstacle_detected:
+            fb_mag = sqrt(fb_x_total**2 + fb_y_total**2)
+
+            floor_fx = 0.0
+            floor_fy = 0.0
+
+            scan = self.current_scan
+            robot_yaw = self.quaternion_to_yaw(robot_pose.orientation)
+            min_rho = self.repulsive_range
+            min_idx = 0
+
+            for j, r in enumerate(scan.ranges):
+                if scan.range_min <= r <= scan.range_max and r < min_rho:
+                    min_rho = r
+                    min_idx = j
+
+                if min_rho < self.repulsive_range:
+                    angle_j         = scan.angle_min + min_idx * scan.angle_increment
+                    global_angle    = robot_yaw + angle_j
+                    obs_x  = qx + min_rho * cos(global_angle)
+                    obs_y  = qy + min_rho * sin(global_angle)
                     dx_obs = qx - obs_x
                     dy_obs = qy - obs_y
-                    # ρi = rho_i (sudah diketahui dari scan)
 
-                    # Di = (1/ρi - 1/ρoi)  [Eq. sebelum Eq. 28]
-                    D_i = (1.0 / (rho_i + self.epsilon)) - (1.0 / self.repulsive_range)
+                    # Floor berbasis Khatib — tidak bergantung (q-qg)
+                    ETA_FLOOR = 0.08
+                    coeff     = ETA_FLOOR * (
+                        1.0/min_rho - 1.0/self.repulsive_range
+                    ) / (min_rho**2)
+                    floor_fx  = coeff * dx_obs / min_rho
+                    floor_fy  = coeff * dy_obs / min_rho
+                    floor_mag = sqrt(floor_fx**2 + floor_fy**2)
 
-                    # ∇Di = -(q - qoi) / ρi³  [Eq. 30]
-                    rho_i_cubed  = (rho_i + self.epsilon) ** 3
-                    grad_Di_x    = -dx_obs / rho_i_cubed
-                    grad_Di_y    = -dy_obs / rho_i_cubed
-
-                    # ∇UBi = ζbi [ Di·∇Di·‖q-qg‖² + Di²·(q-qg) ]  [Eq. 31]
-                    # Force = -∇UBi (negatif gradient)
-                    term1_x = D_i * grad_Di_x * dist_qg_sq
-                    term1_y = D_i * grad_Di_y * dist_qg_sq
-                    term2_x = (D_i**2) * dqx
-                    term2_y = (D_i**2) * dqy
-
-                    fb_x_total += -zeta_b_use * (term1_x + term2_x)
-                    fb_y_total += -zeta_b_use * (term1_y + term2_y)
-
-            i += cluster_size
+                    # Pakai floor jika lebih besar dari Cahyadi result
+                    if floor_mag > fb_mag:
+                        fb_x_total = floor_fx
+                        fb_y_total = floor_fy
 
         # ── Clamp repulsive agar tidak mengalahkan attractive ────
         # Berdasarkan Corollary 1.1: λmin(H) ≥ ζa(1 - n/4ρo⁴) > 0
@@ -482,6 +524,11 @@ class PotentialFieldPlanner(Node):
             robot_pose, target_waypoint
         )
 
+        path_yaw = atan2(
+            target_waypoint.pose.position.y - robot_pose.position.y,
+            target_waypoint.pose.position.x - robot_pose.position.x
+        )
+
         # Total force
         fx_total = fa_x + fb_x
         fy_total = fa_y + fb_y
@@ -493,6 +540,10 @@ class PotentialFieldPlanner(Node):
             fx_total = fa_x * 2.0 + fb_x * 0.2
             fy_total = fa_y * 2.0 + fb_y * 0.2
 
+        if sqrt(fb_x * fb_x + fb_y * fb_y) < 0.01:
+            self.smooth_fx = 0.0
+            self.smooth_fy = 0.0
+
         # Smoothing EMA
         fx_smooth, fy_smooth = self.smooth_force(fx_total, fy_total)
 
@@ -501,8 +552,26 @@ class PotentialFieldPlanner(Node):
         if force_magnitude < self.force_deadband:
             return target_waypoint, fa_x, fa_y, fb_x, fb_y
 
+        desired_yaw = atan2(fy_smooth, fx_smooth)
+        angle_diff = atan2(
+            sin(desired_yaw - path_yaw),
+            cos(desired_yaw - path_yaw)
+        )
+        max_path_deviation = pi / 3.0
+        if abs(angle_diff) > max_path_deviation:
+            desired_yaw = path_yaw + max_path_deviation * (
+                1.0 if angle_diff > 0.0 else -1.0
+            )
+            fx_smooth = cos(desired_yaw) * force_magnitude
+            fy_smooth = sin(desired_yaw) * force_magnitude
+
         # Hitung target position
-        target_distance = min(0.4, force_magnitude)
+        final_goal = self.global_path.poses[-1]
+        distance_to_goal = sqrt(
+            (robot_pose.position.x - final_goal.pose.position.x)**2 +
+            (robot_pose.position.y - final_goal.pose.position.y)**2
+        )
+        target_distance = min(0.5, force_magnitude, distance_to_goal)
         target_x = robot_pose.position.x + (fx_smooth / force_magnitude) * target_distance
         target_y = robot_pose.position.y + (fy_smooth / force_magnitude) * target_distance
 
@@ -548,8 +617,11 @@ class PotentialFieldPlanner(Node):
     # ─────────────────────────────────────────────────────────────
 
     def control_loop(self):
-        if self.global_path is None:
-            self.get_logger().info('Waiting for global path...', throttle_duration_sec=3.0)
+        if self.global_path is None or len(self.global_path.poses) == 0:
+            self.get_logger().info(
+                'Waiting for a non-empty global path...',
+                throttle_duration_sec=3.0
+            )
             return
 
         robot_pose = self.get_robot_pose()
@@ -573,6 +645,7 @@ class PotentialFieldPlanner(Node):
 
         if dist_to_goal < self.goal_threshold:
             self.get_logger().info('Goal reached!')
+            self.navigation_stop_pub.publish(Bool(data=True))
             self.global_path = None
             self.stuck_count = 0
             self.position_history.clear()

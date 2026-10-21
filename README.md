@@ -24,4 +24,11 @@ naufalzn@nzn-VirtualBox:~/Git_Repos/agv_warehouse$ ros2 launch irostech_agv_nav 
 
 
 
+Goal Publisher: ros2 topic pub --once /goal_pose geometry_msgs/msg/PoseStamped "{header: {frame_id: map}, pose: {position: {x: -2.0, y: 2.0, z: 0.0}, orientation: {w: 1.0}}}"
+
+Record Data: ros2 bag record /odom /cmd_vel /scan /global_path /target_pose /planning_status -o AGV02_data01
+
+Extractor from rosbag: python3 extract_bag.py --bag ~/Git_Repos/agv_warehouse/rosbag_AGV/AGV01/AGV01_data03
+
+
 

@@ -5,12 +5,15 @@ from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped, PointStamped
 from visualization_msgs.msg import Marker
 from std_msgs.msg import Header, ColorRGBA
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 
 class GoalPublisher(Node):
     def __init__(self):
         super().__init__('goal_publisher')
         
-        self.goal_pub = self.create_publisher(PoseStamped, '/goal_pose', 10)
+        goal_qos = QoSProfile(depth=10)
+        goal_qos.reliability = ReliabilityPolicy.BEST_EFFORT
+        self.goal_pub = self.create_publisher(PoseStamped, '/goal_pose', goal_qos)
         self.marker_pub = self.create_publisher(Marker, '/goal_marker', 10)
         self.click_sub = self.create_subscription(PointStamped, '/clicked_point', self.clicked_cb, 10)
         

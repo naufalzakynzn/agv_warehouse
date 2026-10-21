@@ -16,7 +16,7 @@ from tf2_ros import (TransformListener, Buffer,
 import numpy as np
 import heapq
 from math import sqrt, atan2, cos, sin
-from rclpy.qos import QoSProfile
+from rclpy.qos import QoSProfile, ReliabilityPolicy
 from rclpy.duration import Duration
  
  
@@ -28,6 +28,9 @@ class AStarPlanner(Node):
         # ── Parameters ────────────────────────────────────────
         self.declare_parameter('grid_resolution',       0.1)
         self.declare_parameter('robot_radius',          0.105)  # TurtleBot3 Burger
+        self.declare_parameter('inflation_radius',      0.15)   # robot radius plus safety margin
+        self.declare_parameter('clearance_cost_radius', 0.35)  # prefer space around corners
+        self.declare_parameter('clearance_cost_gain',   2.0)
         self.declare_parameter('max_planning_time',     5.0)
         self.declare_parameter('replanning_threshold',  0.5)    # was 2.0 — lebih sensitif
         self.declare_parameter('replan_interval',       2.0)    # periodic replan (detik)
@@ -35,22 +38,29 @@ class AStarPlanner(Node):
  
         self.grid_resolution       = self.get_parameter('grid_resolution').value
         self.robot_radius          = self.get_parameter('robot_radius').value
+        self.inflation_radius      = self.get_parameter('inflation_radius').value
+        self.clearance_cost_radius = self.get_parameter('clearance_cost_radius').value
+        self.clearance_cost_gain   = self.get_parameter('clearance_cost_gain').value
         self.max_planning_time     = self.get_parameter('max_planning_time').value
         self.replanning_threshold  = self.get_parameter('replanning_threshold').value
         self.replan_interval       = self.get_parameter('replan_interval').value
         self.obstacle_replan_count = self.get_parameter('obstacle_replan_count').value
  
         qos = QoSProfile(depth=100)
+        goal_qos = QoSProfile(depth=10)
+        goal_qos.reliability = ReliabilityPolicy.BEST_EFFORT
  
         # ── Subscribers ───────────────────────────────────────
         self.map_sub = self.create_subscription(
             OccupancyGrid, '/map', self.map_callback, qos)
         self.goal_sub = self.create_subscription(
-            PoseStamped, '/goal_pose', self.goal_callback, qos)
+            PoseStamped, '/goal_pose', self.goal_callback, goal_qos)
         self.amcl_sub = self.create_subscription(
             PoseWithCovarianceStamped, '/amcl_pose', self.amcl_callback, qos)
         self.obstacle_sub = self.create_subscription(
             Bool, '/obstacle_detected', self.obstacle_callback, qos)
+        self.navigation_stop_sub = self.create_subscription(
+            Bool, '/navigation_stop', self.navigation_stop_callback, qos)
  
         # ── Publishers ────────────────────────────────────────
         self.path_pub   = self.create_publisher(Path, '/global_path', 1)
@@ -101,6 +111,8 @@ class AStarPlanner(Node):
         self.current_goal  = msg
         self.goal_reached  = False
         self.obstacle_count = 0
+        self.is_planning = False  # reset guard agar bisa plan lagi
+        self.last_path = None
         self.get_logger().info(
             f'New goal: ({msg.pose.position.x:.2f}, {msg.pose.position.y:.2f})')
         self.plan_path()
@@ -124,6 +136,12 @@ class AStarPlanner(Node):
             self.get_logger().info(
                 'Obstacle persisten terdeteksi — trigger replan')
             self.plan_path()
+
+    def navigation_stop_callback(self, msg):
+        if msg.data:
+            self.goal_reached = True
+            self.last_path = None
+            self.obstacle_count = 0
  
     # ─────────────────────────────────────────────────────────
     #  Replanning Triggers
@@ -248,6 +266,25 @@ class AStarPlanner(Node):
             return False
         idx = gy * self.current_map.info.width + gx
         return self.current_map.data[idx] < 50
+
+    def is_valid_cell_inflated(self, gx, gy):
+        if self.current_map is None:
+            return False
+
+        inflation_cells = int(self.inflation_radius / self.current_map.info.resolution)
+
+        for dx in range(-inflation_cells,  inflation_cells + 1):
+            for dy in range(-inflation_cells, inflation_cells + 1):
+                if sqrt(dx**2 + dy**2) > inflation_cells:
+                    continue
+                nx, ny = gx + dx, gy + dy
+                if (nx < 0 or nx >= self.current_map.info.width or
+                        ny < 0 or ny >= self.current_map.info.height):
+                    return False
+                idx = ny * self.current_map.info.width + nx 
+                if self.current_map.data[idx] >= 50:
+                    return False
+        return True  
  
     def get_neighbors(self, gx, gy):
         neighbors = []
@@ -256,10 +293,41 @@ class AStarPlanner(Node):
                 if dx == 0 and dy == 0:
                     continue
                 nx, ny = gx + dx, gy + dy
-                if self.is_valid_cell(nx, ny):
-                    cost = 1.414 if abs(dx) + abs(dy) == 2 else 1.0
+                if self.is_valid_cell_inflated(nx, ny):
+                    is_diagonal = abs(dx) + abs(dy) == 2
+                    if (is_diagonal and
+                            (not self.is_valid_cell_inflated(gx + dx, gy) or
+                             not self.is_valid_cell_inflated(gx, gy + dy))):
+                        continue
+                    cost = 1.414 if is_diagonal else 1.0
+                    cost += self.clearance_cost(gx, gy, nx, ny)
                     neighbors.append((nx, ny, cost))
         return neighbors
+
+    def clearance_cost(self, gx, gy, nx, ny):
+        """Penalize valid cells that are close to an obstacle."""
+        resolution = self.current_map.info.resolution
+        radius_cells = max(1, int(self.clearance_cost_radius / resolution))
+        nearest_distance = self.clearance_cost_radius
+
+        for offset_x in range(-radius_cells, radius_cells + 1):
+            for offset_y in range(-radius_cells, radius_cells + 1):
+                if sqrt(offset_x**2 + offset_y**2) > radius_cells:
+                    continue
+                obstacle_x = nx + offset_x
+                obstacle_y = ny + offset_y
+                if (0 <= obstacle_x < self.current_map.info.width and
+                        0 <= obstacle_y < self.current_map.info.height):
+                    index = obstacle_y * self.current_map.info.width + obstacle_x
+                    if self.current_map.data[index] >= 50:
+                        nearest_distance = min(
+                            nearest_distance,
+                            sqrt(offset_x**2 + offset_y**2) * resolution)
+
+        if nearest_distance >= self.clearance_cost_radius:
+            return 0.0
+        return self.clearance_cost_gain * (
+            self.clearance_cost_radius / max(nearest_distance, resolution) - 1.0)
  
     def heuristic(self, gx1, gy1, gx2, gy2):
         return sqrt((gx1-gx2)**2 + (gy1-gy2)**2)
@@ -274,7 +342,7 @@ class AStarPlanner(Node):
         ggx, ggy = self.world_to_grid(goal_x, goal_y)
 
         # Jika goal masih valid, tidak perlu cari alternatif
-        if ggx is not None and self.is_valid_cell(ggx, ggy):
+        if ggx is not None and self.is_valid_cell_inflated(ggx, ggy):
             return goal_x, goal_y
 
         self.get_logger().warn(
@@ -297,7 +365,7 @@ class AStarPlanner(Node):
                     cx = ggx + dx
                     cy = ggy + dy
 
-                    if not self.is_valid_cell(cx, cy):
+                    if not self.is_valid_cell_inflated(cx, cy):
                         continue
 
                     # Konversi ke world
@@ -332,8 +400,8 @@ class AStarPlanner(Node):
         sgx, sgy = self.world_to_grid(sx, sy)
         ggx, ggy = self.world_to_grid(gx, gy)
  
-        if (sgx is None or not self.is_valid_cell(sgx, sgy) or
-                ggx is None or not self.is_valid_cell(ggx, ggy)):
+        if (sgx is None or not self.is_valid_cell_inflated(sgx, sgy) or
+            ggx is None or not self.is_valid_cell_inflated(ggx, ggy)):
             self.get_logger().error(
                 f'Invalid start/goal cell: '
                 f'start=({sgx},{sgy}) goal=({ggx},{ggy})')
@@ -390,16 +458,8 @@ class AStarPlanner(Node):
     # ─────────────────────────────────────────────────────────
  
     def smooth_path(self, path):
-        if len(path) < 3:
-            return path
-        smoothed = [path[0]]
-        for i in range(1, len(path) - 1):
-            px, py = path[i-1]
-            cx, cy = path[i]
-            nx, ny = path[i+1]
-            smoothed.append(((px+cx+nx)/3.0, (py+cy+ny)/3.0))
-        smoothed.append(path[-1])
-        return smoothed
+        # Keep A* waypoints unchanged; averaging can move them into clearance margins.
+        return path
  
     # ─────────────────────────────────────────────────────────
     #  Path Message
@@ -478,6 +538,7 @@ class AStarPlanner(Node):
             ).nanoseconds / 1e9
 
             if path is None:
+                self.path_pub.publish(self.create_path_message([]))
                 status = String()
                 status.data = 'PLANNING_FAILED'
                 self.status_pub.publish(status)

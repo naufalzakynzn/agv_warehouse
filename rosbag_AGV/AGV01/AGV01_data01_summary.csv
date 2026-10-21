@@ -1,0 +1,2 @@
+bag_name,success,path_length_m,time_to_goal_s,avg_linear_vel,avg_angular_vel,angular_vel_variance,total_heading_change_deg,min_obstacle_dist_m,collision_count,near_miss_count,direction_changes
+AGV01_data01,True,2.8576,38.5225,0.0777,0.1565,0.093558,318.66,0.2402,0,0,257

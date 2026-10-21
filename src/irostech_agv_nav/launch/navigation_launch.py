@@ -25,7 +25,7 @@ def generate_launch_description():
 
     declare_use_sim_time = DeclareLaunchArgument(
         'use_sim_time',
-        default_value='true',  # FIXED: true untuk simulasi
+        default_value='true',  
         description='Use simulation time'
     )
 
@@ -47,7 +47,7 @@ def generate_launch_description():
             PathJoinSubstitution([
                 FindPackageShare('turtlebot3_gazebo'),
                 'launch',
-                'turtlebot3_world.launch.py'
+                'turtlebot3_dqn_stage4.launch.py'
             ])
         ]),
         launch_arguments={
@@ -95,11 +95,14 @@ def generate_launch_description():
         executable='astar_planner',
         name='astar_planner',
         parameters=[{
-            'grid_resolution':       0.1,
-            'robot_radius':          0.105,   
-            'max_planning_time':     5.0,
-            'replanning_threshold':  0.3,    
-            'replan_interval':       2.0,     
+            'grid_resolution': 0.1,
+            'robot_radius': 0.105, 
+            'inflation_radius': 0.15,  
+            'clearance_cost_radius': 0.25,
+            'clearance_cost_gain': 1.0,
+            'max_planning_time': 5.0,
+            'replanning_threshold': 0.3,    
+            'replan_interval': 2.0,     
             'obstacle_replan_count': 5,       
         }],
         output='screen'
@@ -118,11 +121,14 @@ def generate_launch_description():
             'attractive_gain': 1.0,
             'repulsive_gain': 0.10,
             'repulsive_range': 0.35,
-            'goal_threshold': 0.2,
+            'goal_threshold': 0.2, # 0.2
             'max_linear_vel': 0.22,
             'max_angular_vel': 1.0,
             'lookahead_distance': 0.4,
+            'min_lookahead_distance': 0.15,
+            'final_approach_distance': 0.75,
             'force_smooth_alpha': 0.10,
+            'force_deadband': 0.01,
         }],
         output='screen'
     )
@@ -135,13 +141,17 @@ def generate_launch_description():
         executable='khatib_potentialfield_code',
         name='khatib_potentialfield_code',
         parameters=[{
-            'attractive_gain': 1.0,
-            'repulsive_gain': 0.3,
-            'repulsive_range': 0.35,
+            'zeta': 1.0,
+            'eta': 0.10,
+            'rho_o': 0.35,
             'goal_threshold': 0.2,
             'max_linear_vel': 0.22,
             'max_angular_vel': 1.0,
-            'lookahead_distance': 0.5,
+            'lookahead_distance': 0.4,
+            'min_lookahead_distance': 0.15,
+            'final_approach_distance': 0.75,
+            'force_smooth_alpha': 0.10,
+            'min_target_step': 0.10,
         }],
         output='screen'
     )
@@ -153,10 +163,12 @@ def generate_launch_description():
         parameters=[{
             # ── Batas fisik TurtleBot3 Burger ──────────────────
             'max_linear_vel':  0.22,    # hardware limit Burger (m/s)
-            'max_angular_vel': 0.6,     # konservatif dari limit 2.84 rad/s
+            'max_angular_vel': 1.0,     # konservatif dari limit 2.84 rad/s
             'repulsive_range': 0.35,    # influence radius obstacle (m)
             'goal_threshold':  0.2,     # toleransi goal (m)
             'lookahead_distance': 0.4,  # lookahead waypoint (m)
+            'min_lookahead_distance': 0.15,
+            'final_approach_distance': 0.75,
  
             # ── Parameter APF Cahyadi 2025 ─────────────────────
             'zeta_a':       1.5,        # ζa attractive gain
@@ -164,8 +176,8 @@ def generate_launch_description():
             'kd_damping':   2.5,        # kd damping ≈ 2*sqrt(1*1.5)
  
             # ── Smoothing & stabilitas ─────────────────────────
-            'force_smooth_alpha': 0.15, # EMA alpha — lebih kecil = lebih smooth
-            'force_deadband':     0.05, # abaikan force < nilai ini (cegah zig-zag)
+            'force_smooth_alpha': 0.10, # disamakan dengan PF pembanding
+            'force_deadband':     0.01, # sama dengan PF biasa
             'epsilon':        1e-6,     # numerik safety (cegah divide-by-zero)
  
             # ── Parameter Dynamic mode (aktif jika CONTROL_MODE='dynamic') ──
@@ -237,8 +249,8 @@ def generate_launch_description():
         astar_planner_node,
         
         # Obstacle Avoidance: Uncomment ONE of the following:
-        potential_field_node,              # Use Potential Field method
-        # khatib_pf_node,                  # Use Khatib Potential Field method
+        # potential_field_node,              # Use Potential Field method
+        khatib_pf_node,                  # Use Khatib Potential Field method
         # modified_APF_node,               # Use Modified APF Cahyadi method    
         
         adaptive_pid_node,
